@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+
+[Unit]
+Description=Report which process prevents the system from suspending
+
+[Service]
+ExecStart=%h/.local/bin/suspend-blocker
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,274 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+"""Show which process/service/mount prevents the system from suspending.
+
+  suspend-blocker            follow the log and send desktop notifications
+  suspend-blocker --history  print past failures (may need sudo)
+  ... | suspend-blocker --stdin   analyse a kernel log from stdin
+
+Needs read access to the kernel log (group systemd-journal or root).
+"""
+import argparse
+import glob
+import html
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+
+HEADER = re.compile(r"Freezing (.+?) failed after ([\d.]+) seconds")
+TASK = re.compile(r"task:(.+?)\s+state:(\S).*?\bpid:\s*(\d+)(?:\s+tgid:\s*(\d+))?")
+FRAME = re.compile(r"^\s*(\? )?([\w.]+)\+0x[0-9a-f]+/0x[0-9a-f]+")
+END = re.compile(r"Restarting tasks|OOM killer enabled|PM: suspend exit")
+IDLE = 2  # seconds without a new line after which a block is considered complete
+
+CAUSES = [
+    ("FUSE", re.compile(r"^(__)?fuse_|^request_wait_answer$")),
+    ("NFS", re.compile(r"^_*nfs\d?_|^rpc_")),
+    ("SMB/CIFS", re.compile(r"^_*(cifs|smb2|SMB2)_|^wait_for_response$")),
+    ("autofs", re.compile(r"^autofs")),
+    ("NVIDIA driver", re.compile(r"^(nvidia|nv_|_nv\d)")),
+    ("disk I/O", re.compile(r"^(io_schedule|blk_|submit_bio)")),
+]
+
+
+def read(path):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def cmdline(pid):
+    """Reading /proc/PID/cmdline can itself block if the process hangs."""
+    out = []
+    t = threading.Thread(
+        target=lambda: out.append(read(f"/proc/{pid}/cmdline")), daemon=True)
+    t.start()
+    t.join(1)
+    return out[0].replace("\0", " ").strip() if out else ""
+
+
+def unit(pid):
+    """systemd unit of a process, prefixed with --user for user units."""
+    path = read(f"/proc/{pid}/cgroup").strip().rpartition("::")[2]
+    units = [p for p in path.split("/") if p.endswith((".service", ".scope"))]
+    if not units:
+        return ""
+    name = re.sub(r"\\x([0-9a-f]{2})", lambda m: chr(int(m[1], 16)), units[-1])
+    in_user_manager = re.search(r"/user@\d+\.service/.", path)
+    return ("--user " if in_user_manager else "") + name
+
+
+def fuse_mounts():
+    """All FUSE mounts. Deliberately never accesses the mount points themselves."""
+    mounts = {}
+    for line in read("/proc/self/mountinfo").splitlines():
+        left, _, right = line.partition(" - ")
+        left, right = left.split(), right.split()
+        if not re.match(r"fuse(blk)?(\.|$)", right[0]):
+            continue
+        conn = left[2].split(":")[1]
+        point = re.sub(r"\\(\d{3})", lambda m: chr(int(m[1], 8)), left[4])
+        waiting = read(f"/sys/fs/fuse/connections/{conn}/waiting").strip()
+        mounts.setdefault(conn, {
+            "point": point, "type": right[0],
+            "waiting": int(waiting or 0), "pid": None})
+    return mounts
+
+
+def find_servers(mounts):
+    """Map FUSE connections to the process serving them."""
+    for fd in glob.iglob("/proc/[0-9]*/fd/*"):
+        try:
+            if os.readlink(fd) != "/dev/fuse":
+                continue
+        except OSError:
+            continue
+        m = re.search(r"fuse_connection:\s*(\d+)", read(fd.replace("/fd/", "/fdinfo/")))
+        if m and m[1] in mounts:
+            mounts[m[1]]["pid"] = fd.split("/")[2]
+    # Fallback for kernels without fuse_connection in fdinfo
+    missing = [m for m in mounts.values() if not m["pid"]]
+    if missing:
+        for d in glob.iglob("/proc/[0-9]*"):
+            pid = d.split("/")[2]
+            args = read(f"{d}/cmdline").split("\0") if os.path.exists(f"{d}/exe") else []
+            for m in missing:
+                if m["point"] in args:
+                    m["pid"] = m["pid"] or pid
+
+
+def program(task, live):
+    """Program name instead of thread name (e.g. keepassxc, not "Thread (pooled)")."""
+    if live and read(f"/proc/{task['pid']}/comm").strip()[:15] == task["comm"][:15]:
+        return read(f"/proc/{task['tgid']}/comm").strip() or task["comm"]
+    return task["comm"]
+
+
+def open_paths(pid):
+    paths = []
+    for link in [f"/proc/{pid}/cwd", *glob.glob(f"/proc/{pid}/fd/*")]:
+        try:
+            paths.append(os.readlink(link))
+        except OSError:
+            pass
+    return paths
+
+
+def describe_mount(m):
+    text = f"{m['point']} ({m['type']})"
+    if m["pid"]:
+        text += f" ← {unit(m['pid']) or read('/proc/%s/comm' % m['pid']).strip()}"
+    return text
+
+
+class Event:
+    def __init__(self, what, seconds, stamp):
+        self.what, self.seconds, self.stamp = what, seconds, stamp
+        self.tasks = []
+
+    def add(self, line):
+        m = TASK.search(line)
+        if m:
+            self.tasks.append({"comm": m[1], "state": m[2], "pid": m[3],
+                               "tgid": m[4] or m[3], "frames": []})
+            return
+        m = FRAME.match(line)
+        if m and self.tasks and not m[1]:
+            self.tasks[-1]["frames"].append(m[2])
+
+    def report(self, live):
+        # FUSE state first: it is quickly outdated after thawing.
+        mounts = fuse_mounts() if live else {}
+        fuse = any(self.cause(t) == "FUSE" for t in self.tasks)
+        if fuse:
+            find_servers(mounts)
+        lines = []
+        for t in self.tasks:
+            lines += self.report_task(t, live, mounts)
+        if not self.tasks:
+            lines.append("The kernel did not name a process.")
+        if fuse and live:
+            busy = [m for m in mounts.values() if m["waiting"]]
+            if busy:
+                lines.append("FUSE mounts with pending requests:")
+                lines += [f"  • {describe_mount(m)}: {m['waiting']}" for m in busy]
+            else:
+                lines.append("No FUSE request pending any more. Candidates:")
+                lines += [f"  • {describe_mount(m)}" for m in mounts.values()]
+        return lines
+
+    @staticmethod
+    def cause(task):
+        for frame in task["frames"]:
+            for name, pattern in CAUSES:
+                if pattern.search(frame):
+                    return name
+        return None
+
+    def report_task(self, t, live, mounts):
+        lines = [f"{t['comm']} (PID {t['tgid']}, state {t['state']})"]
+        cause = self.cause(t)
+        # Only use the PID if it still belongs to the same process
+        if live and read(f"/proc/{t['pid']}/comm").strip()[:15] == t["comm"][:15]:
+            u = unit(t["pid"])
+            if u:
+                lines.append(f"  Unit: {u}")
+            cmd = cmdline(t["tgid"])
+            if cmd:
+                lines.append(f"  Command: {cmd[:150]}")
+            if cause == "FUSE":
+                paths = open_paths(t["tgid"])
+                for m in mounts.values():
+                    if any(p == m["point"] or p.startswith(m["point"] + "/") for p in paths):
+                        lines.append(f"  Uses: {describe_mount(m)}")
+        if cause:
+            lines.append(f"  Waiting for: {cause}")
+        elif t["frames"]:
+            lines.append("  Stuck in: " + " ← ".join(
+                [f for f in t["frames"] if not re.search(r"schedule", f)][:4]))
+        return lines
+
+
+def emit(event, live, notify):
+    lines = event.report(live)
+    title = f"Suspend blocked by: {', '.join(dict.fromkeys(program(t, live) for t in event.tasks)) or 'unknown'}"
+    print(f"{event.stamp}{title} ({event.what}, {event.seconds} s)")
+    print("\n".join("  " + line for line in lines) + "\n", flush=True)
+    if notify:
+        try:
+            subprocess.run(
+                ["notify-send", "-u", "critical", "-a", "Suspend", "-i", "dialog-warning",
+                 "--", title, html.escape("\n".join(lines), quote=False)], timeout=10)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            print(f"Notification failed: {e}", file=sys.stderr)
+
+
+def process(stream, live, notify):
+    lines = queue.Queue()
+
+    def pump():
+        for line in stream:
+            lines.put(line.rstrip("\n"))
+        lines.put(None)
+
+    threading.Thread(target=pump, daemon=True).start()
+    event = None
+    while True:
+        try:
+            line = lines.get(timeout=IDLE if event and live else None)
+        except queue.Empty:
+            line = ""
+            done = True
+        else:
+            done = line is None or bool(END.search(line) or HEADER.search(line))
+        if event and done:
+            emit(event, live, notify)
+            event = None
+        if line is None:
+            return
+        # "2026-12-28T17:00:00+01:00 host kernel: message" or just the message
+        stamp, sep, message = line.partition(" kernel: ")
+        if not sep:
+            stamp, message = "", line
+        m = HEADER.search(message)
+        if m:
+            event = Event(m[1], m[2], stamp.split(" ")[0] + " " if stamp else "")
+        elif event:
+            event.add(message)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--history", action="store_true", help="print past failures")
+    p.add_argument("--since", default="-30 days", help="time range for --history")
+    p.add_argument("--stdin", action="store_true", help="read log from stdin")
+    p.add_argument("--no-notify", action="store_true", help="text output only")
+    a = p.parse_args()
+    if a.stdin:
+        process(sys.stdin, True, not a.no_notify)
+        return 0
+    # Without read access journalctl just silently returns nothing.
+    probe = subprocess.run(["journalctl", "-q", "-n1", "-ocat", "_TRANSPORT=kernel"],
+                           capture_output=True, text=True)
+    if not probe.stdout.strip():
+        sys.exit("No access to the kernel log. To fix this:\n"
+                 "  sudo usermod -aG systemd-journal $USER   (then reboot)")
+    # _TRANSPORT instead of -k, because -k is limited to the current boot
+    cmd = ["journalctl", "-q", "--no-pager", "-o", "short-iso", "_TRANSPORT=kernel"]
+    cmd += ["--since", a.since] if a.history else ["-f", "-n0"]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, errors="replace") as j:
+        process(j.stdout, not a.history, not (a.history or a.no_notify))
+    return j.returncode
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
